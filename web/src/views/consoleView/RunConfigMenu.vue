@@ -415,8 +415,7 @@ const contextTrigger = computed(() => rolloverTriggerForModel(effectiveModelObj.
 
 function modelRowAriaLabel(group) {
 	const primary = pickDefaultChannelForGroup(group) || group.channels[0];
-	const label = primary ? `${group.name}（${primary.key}）` : group.name;
-	return props.stacked ? `${label}，上下文 ${contextWindowText(primary)}` : label;
+	return primary ? `${group.name}（${primary.key}）` : group.name;
 }
 
 function toggleFavorite(cid) {
@@ -649,6 +648,7 @@ defineExpose({ blurSearch });
 									class="rcm-model-select model-select"
 									:aria-pressed="selectedLogicalCid === group.cid"
 									:aria-label="modelRowAriaLabel(group)"
+									:aria-description="props.stacked ? `上下文 ${contextWindowText(pickDefaultChannelForGroup(group))}` : undefined"
 									@click="selectLogicalGroup(group)"
 								>
 									<ModelFamilyIcon :family="group.family" />
