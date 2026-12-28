@@ -1,5 +1,9 @@
 <script setup>
 import {computed, nextTick, onBeforeUnmount, onMounted, ref, watch} from "vue";
+import {ElMessage} from "element-plus";
+import {request as requestApp} from "../../innerApps/api.js";
+import {selectionDraft} from "../../innerApps/selection.js";
+import {referenceErrorText} from "../../references/codec.js";
 import ReferenceEditor from "../../references/ReferenceEditor.vue";
 import ReferencePlainText from "../../references/ReferencePlainText.vue";
 import PendingInteractionSheet from "./PendingInteractionSheet.vue";
@@ -12,17 +16,10 @@ import ImageOneTurnMenu from './ImageOneTurnMenu.vue';
 import PersonaMenu from './PersonaMenu.vue';
 import ComposerToolsMenu from './ComposerToolsMenu.vue';
 import RunConfigMenu from './RunConfigMenu.vue';
-import {Blocks, Eraser, ImageIcon, LayoutGrid, Paperclip as PaperclipIcon, Plus as PlusIcon, UserRound} from "@lucide/vue";
+import {Blocks, Eraser, ImageIcon, Paperclip as PaperclipIcon, Plus as PlusIcon, UserRound} from "@lucide/vue";
+import {desktopClient, shortcut} from '../../desktopClient.js';
 import { userStorage } from '../../sessionBoundary.js';
-import {
-	ArrowDown,
-	Close,
-	Document,
-	Paperclip,
-	Plus,
-	Promotion,
-	Timer,
-} from "@element-plus/icons-vue";
+import {ChevronDown as ArrowDown, FileText as Document, Timer, X as Close} from "@lucide/vue";
 import {
 	fmtBytes,
 	modelShortLabel,
@@ -86,12 +83,15 @@ const props = defineProps({
 	contextThresholdDisplay: {type: String, default: "—"},
 	contextWindowDisplay: {type: String, default: "—"},
 	contextPercentDisplay: {type: String, default: "—"},
+	tokenParts: {type: Object, default: () => ({})},
+	tokensDetail: {type: String, default: ""},
 	tokensText: {type: String, default: "0"},
 	cachePercentText: {type: String, default: "—"},
 	durationText: {type: String, default: "—"},
 	costText: {type: String, default: "$0.0000"},
 });
 const emit = defineEmits([
+	"open-usage",
 	"update:draft",
 	"update:modelQuery",
 	"attachment-change",
@@ -151,7 +151,7 @@ const runConfigMetaParts = computed(() => {
 	const parts = [];
 	if (props.supportsThinking) parts.push({key: 'thinking', text: compactThinkingLabel(props.effectiveThinking)});
 	if (props.currentFast) parts.push({key: 'fast', text: 'Fast'});
-	if (props.contextDisplay && props.contextDisplay !== "—") parts.push({key: 'context', text: props.contextDisplay});
+	if (props.contextDisplay && props.contextDisplay !== "—" && (!desktopClient || props.contextUsage?.known)) parts.push({key: 'context', text: props.contextDisplay});
 	return parts;
 });
 const runConfigMetaText = computed(() => runConfigMetaParts.value.map(part => part.text).join(" · "));
@@ -340,8 +340,32 @@ const phone = ref(false);
 let phoneMedia = null;
 function updatePhone() { phone.value = Boolean(phoneMedia?.matches); }
 const imageMenu = ref(null), extensionsMenu = ref(null), personaMenu = ref(null);
+const composerStatus = ref(null), composerDevice = ref(null);
+
+// The slot can change after the model loads. Measure the room left by the actual
+// device and tools, not the viewport (the sidebar can resize independently).
+function fitRunConfig() {
+	const status = composerStatus.value;
+	if (!status || props.compact) return;
+	status.removeAttribute('data-fit');
+	const model = status.querySelector('.run-config-chip-model');
+	if (!model || !status.clientWidth) return;
+	const clipped = () => model.scrollWidth > model.clientWidth;
+	if (!phone.value && clipped()) status.dataset.fit = 'percent';
+	if (props.contextStrategy === 'model_summary' && clipped()) status.dataset.fit = 'brief';
+	if (clipped()) status.dataset.fit = 'essential';
+}
+watch([composerStatus, composerDevice], ([status, device], _, onCleanup) => {
+	if (!status || props.compact || typeof ResizeObserver === 'undefined') return;
+	const observer = new ResizeObserver(fitRunConfig);
+	observer.observe(status);
+	if (device) observer.observe(device);
+	onCleanup(() => observer.disconnect());
+}, {flush: 'post'});
+watch([phone, runConfigModelText, runConfigMetaText, runConfigStrategyText], fitRunConfig, {flush: 'post'});
+
+const hasDraft = computed(() => Boolean(props.draft || props.pendingAttachments.length));
 const toolItems = computed(() => {
-	const draftEmpty = !props.draft && !props.pendingAttachments.length;
 	return [
 		{key: "new", label: "新话题", icon: PlusIcon},
 		{key: "attach", label: "上传图片或附件", icon: PaperclipIcon},
@@ -350,7 +374,7 @@ const toolItems = computed(() => {
 		...(props.personaAvailable ? [{key: "persona", label: "人设", hint: personaMenu.value?.summary || "", icon: UserRound, on: Boolean(props.promptTemplate), attention: Boolean(props.promptTemplateMissing || personaMenu.value?.attention), more: true}] : []),
 		...(props.contextStrategy === "model_summary"
 			? [{key: "compact", label: props.compacting ? "正在压缩上下文…" : "手动压缩上下文", icon: ContextCompactionIcon, disabled: !props.canCompact || props.compacting}] : []),
-		...(props.running || draftEmpty || props.compact ? [] : [{key: "clear", label: "清空草稿", icon: Eraser}]),
+		...(props.running || !hasDraft.value || props.compact ? [] : [{key: "clear", label: "清空草稿", icon: Eraser}]),
 	];
 });
 const toolsMarked = computed(() => Boolean(props.imageOneTurn?.enabled || props.promptTemplate));
@@ -377,7 +401,7 @@ function handleKeydown(event) {
 function onComposerKeydownCapture(event) {
 	// ReferenceEditor normally sends on Enter. Intercept only touch-keyboard Enter
 	// before its ProseMirror handler; keep desktop shortcuts and IME untouched.
-	if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey ||
+	if (desktopClient || event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey ||
 		event.isComposing || event.keyCode === 229 ||
 		!window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches) return;
 	const editor = composerTextarea.value?.editor;
@@ -387,6 +411,20 @@ function onComposerKeydownCapture(event) {
 	event.preventDefault();
 	event.stopPropagation();
 	editor.commands.insertContent({type: "hardBreak"});
+	revealComposerCaret();
+}
+
+// The viewport can shrink without a text transaction. Scroll only the editor,
+// never its ancestors or the conversation the user is reading.
+function revealComposerCaret() {
+	const view = composerTextarea.value?.editor?.view;
+	if (!view?.dom || view.dom !== document.activeElement || view.composing || !view.state.selection.empty) return;
+	const el = view.dom;
+	if (el.scrollHeight <= el.clientHeight) return;
+	const caret = view.coordsAtPos(view.state.selection.head);
+	const box = el.getBoundingClientRect();
+	if (caret.bottom > box.bottom) el.scrollTop += Math.ceil(caret.bottom - box.bottom) + 4;
+	else if (caret.top < box.top) el.scrollTop -= Math.ceil(box.top - caret.top) + 4;
 }
 
 function scheduleRunConfigPosition() {
@@ -434,14 +472,64 @@ watch(() => props.modelMenuOpen, (open, _, onCleanup) => {
 	});
 }, {flush: "post", immediate: true});
 
+let appAskGeneration = 0;
+watch(() => props.conversationUuid, () => { appAskGeneration++; });
+watch(() => props.draft, value => { if (!value) appAskGeneration++; });
+// A table belongs to its own column, even if the same conversation is open in
+// both the assistant and the main console. Never resolve a draft from window.
+watch(composerShell, (el, _, onCleanup) => {
+	const column = el?.closest('.conversation-column');
+	if (!column) return;
+	column.addEventListener('openbear:table-draft', onTableDraft);
+	onCleanup(() => column.removeEventListener('openbear:table-draft', onTableDraft));
+});
+function onTableDraft(event) {
+	const {target, detail, currentTarget} = event;
+	const timeline = target.closest?.('[data-media-draft]');
+	const editor = composerShell.value;
+	if (!props.conversationUuid || detail?.conversationUuid !== props.conversationUuid
+		|| timeline?.dataset.mediaDraft !== props.conversationUuid || timeline.closest('.conversation-column') !== currentTarget
+		|| !editor?.isConnected || editor.closest('[inert]') || !editor.getClientRects().length) return;
+	event.stopPropagation();
+	const text = detail?.text;
+	if (typeof text !== 'string' || !text.trim()) return;
+	const draft = props.draft || '';
+	if (draft.trimEnd().endsWith(text)) { void focus(); return; }
+	if (/openbear:\/\/ref\//i.test(text)) { ElMessage.warning('所选行包含其他引用，请直接复制需要的文字'); return; }
+	emit('update:draft', `${draft}${draft && !draft.endsWith('\n') ? '\n' : ''}${text}\n`);
+	void focus();
+}
+async function onAppAsk({detail}) {
+	if (!detail?.doc || props.compact || composerShell.value?.inert) return;
+	if (detail.conversationUuid && detail.conversationUuid !== props.conversationUuid) return;
+	const generation = ++appAskGeneration;
+	try {
+		const fill = await selectionDraft(detail, requestApp);
+		if (generation !== appAskGeneration || composerShell.value?.inert) return;
+		// Even `submit` is a proposal. Only our existing user controls can send.
+		emit('update:draft', fill(props.draft));
+		void focus();
+		if (!detail.edit && (detail.text || detail.mode === 'submit')) ElMessage.info('已带入输入框，核对后请手动发送');
+	} catch (err) {
+		if (generation !== appAskGeneration) return;
+		ElMessage.warning(['invalid_selection', 'selection_expired'].includes(err.code)
+			? referenceErrorText(err.code) : err.message || '带入聊天失败，请重新选择');
+	}
+}
+
 onMounted(() => {
+	window.addEventListener('openbear:app-ask', onAppAsk);
 	phoneMedia = window.matchMedia?.("(max-width: 760px)") || null;
 	updatePhone();
 	phoneMedia?.addEventListener?.("change", updatePhone);
 	const el = composerShell.value;
 	if (!el) return;
+	let lastHeight = 0;
 	const notifyHeight = () => {
-		emit("height-change", Math.ceil(el.getBoundingClientRect().height));
+		const height = Math.ceil(el.getBoundingClientRect().height);
+		if (height < lastHeight && phone.value) revealComposerCaret();
+		lastHeight = height;
+		emit("height-change", height);
 		scheduleRunConfigPosition();
 	};
 	notifyHeight();
@@ -453,6 +541,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
 	cancelStopShapePress();
+	appAskGeneration++;
+	window.removeEventListener('openbear:app-ask', onAppAsk);
 	phoneMedia?.removeEventListener?.("change", updatePhone);
 	composerResizeObserver?.disconnect();
 	composerResizeObserver = null;
@@ -460,8 +550,8 @@ onBeforeUnmount(() => {
 
 const STOP_BUTTON_SHAPE_KEY = 'openbear.console.stopButtonShape.v1';
 function readStopButtonShape() {
-	try { return userStorage(window.localStorage).getItem(STOP_BUTTON_SHAPE_KEY) === 'circle' ? 'circle' : 'square'; }
-	catch { return 'square'; }
+	try { return userStorage(window.localStorage).getItem(STOP_BUTTON_SHAPE_KEY) === 'square' ? 'square' : 'circle'; }
+	catch { return 'circle'; }
 }
 // Read before the first render; send and stop share the same persisted shape,
 // including the idle frame before the conversation's running state is restored.
@@ -546,7 +636,7 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 </script>
 
 <template>
-	<footer ref="composerShell" class="composer-shell shrink-0 pb-3 pt-5" :class="{'is-compact': props.compact}">
+	<footer ref="composerShell" class="composer-shell shrink-0" :class="{'is-compact': props.compact}">
 		<div class="composer-content pointer-events-auto relative mx-auto">
 			<div v-if="props.pendingSteering.length" class="steering-queue-card">
 				<div class="steering-queue-title">
@@ -604,7 +694,7 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 					ref="composerTextarea"
 					:model-value="props.draft"
 					:current-conversation="props.conversationUuid"
-					placeholder="在这里输入消息"
+					:placeholder="props.compact ? '在这里输入消息' : desktopClient && props.conversationUuid.startsWith('local:') ? '输入消息…' : '继续对话…'"
 					@update:model-value="emit('update:draft', $event)"
 					@send="props.canSend && emit('send')"
 					@keydown.capture="onComposerKeydownCapture"
@@ -616,21 +706,21 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 						<ComposerToolsMenu v-if="phone" :items="toolItems" :conversation-uuid="props.conversationUuid" @select="onToolSelect">
 							<template #trigger="{open}">
 								<button type="button" class="tool-btn composer-tools-trigger" :class="{'tool-btn-active': open}" aria-label="功能" aria-haspopup="dialog" :aria-expanded="open">
-									<LayoutGrid :stroke-width="1.5"/>
+									<PlusIcon :stroke-width="1.65"/>
 									<span v-if="toolsMarked" class="persona-menu-mark composer-tools-mark" aria-hidden="true"></span>
 								</button>
 							</template>
 						</ComposerToolsMenu>
 						<template v-else>
-							<el-tooltip content="新话题（Ctrl+N）" placement="top" :show-after="260">
-								<button type="button" class="tool-btn" aria-label="新话题（Ctrl+N）" @click="emit('new-session')">
-									<Plus/>
+							<el-tooltip :content="shortcut('新话题（Ctrl+N）')" placement="top" :show-after="260">
+								<button type="button" class="tool-btn" :aria-label="shortcut('新话题（Ctrl+N）')" @click="emit('new-session')">
+									<PlusIcon :stroke-width="1.65"/>
 								</button>
 							</el-tooltip>
-							<el-tooltip content="上传图片或附件" placement="top" :show-after="260">
+							<el-tooltip content="上传图片或附件 · 图片/文本附件会随本轮发送" placement="top" :show-after="260">
 								<button type="button" class="tool-btn tool-btn-accent" aria-label="上传图片或附件"
 								        @click="openFilePicker">
-									<Paperclip/>
+									<PaperclipIcon :stroke-width="1.7"/>
 								</button>
 							</el-tooltip>
 						</template>
@@ -668,15 +758,18 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 						<el-tooltip v-if="!phone && props.contextStrategy === 'model_summary'" :content="props.compacting ? '正在压缩上下文…' : '手动压缩上下文'" placement="top" :show-after="260">
 							<button type="button" class="tool-btn" aria-label="手动压缩上下文" :disabled="!props.canCompact || props.compacting" @click="emit('compact')"><ContextCompactionIcon :class="{'context-compacting-icon': props.compacting}" /></button>
 						</el-tooltip>
-						<el-tooltip v-if="!phone && !props.compact" content="清空草稿" placement="top" :show-after="260">
-							<button type="button" class="tool-btn composer-clear" aria-label="清空草稿"
-							        :disabled="props.running || (!props.draft && !props.pendingAttachments.length)"
-							        @click="clearDraft">
-								<Close/>
-							</button>
-						</el-tooltip>
+						<template v-if="!phone && !props.compact">
+							<el-tooltip v-if="hasDraft" :content="props.pendingAttachments.length ? '清空草稿和附件' : '清空草稿'" placement="top" :show-after="260">
+								<button type="button" class="tool-btn composer-clear" aria-label="清空草稿" :disabled="props.running" @click="clearDraft">
+									<Eraser/>
+								</button>
+							</el-tooltip>
+							<!-- Keep the run controls in place when the first character is typed. -->
+							<span v-else class="tool-btn invisible" aria-hidden="true"/>
+						</template>
 					</div>
-					<div class="composer-status">
+					<div ref="composerStatus" class="composer-status">
+						<div v-if="$slots['work-device']" ref="composerDevice" class="composer-device"><slot name="work-device"/></div>
 						<button v-if="phone" type="button" class="status-chip run-config-chip" aria-label="运行配置" :aria-description="[`上下文压缩：${runConfigStrategyText}`, runConfigStatusLabel].filter(Boolean).join('，')"
 						        :class="props.modelMenuOpen ? 'status-chip-active' : ''" @click="runConfigMobileVisible = !runConfigMobileVisible">
 							<span class="run-config-chip-main">
@@ -687,7 +780,7 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 								</span>
 								<span v-if="runConfigMetaParts.length" class="run-config-chip-meta"><span v-for="part in runConfigMetaParts" :key="part.key" class="run-config-meta-part" :class="part.key === 'fast' ? 'run-config-meta-fast' : ''" :title="part.key === 'fast' ? 'Fast 模式' : undefined"><ModelFeatureIcon v-if="part.key === 'fast'" name="zap"/><template v-else><svg v-if="part.key === 'context'" class="run-config-context-ring" :class="runConfigContextRingClass" viewBox="0 0 24 24" aria-hidden="true"><circle class="run-config-context-ring-track" cx="12" cy="12" r="9"/><circle class="run-config-context-ring-fill" cx="12" cy="12" r="9" pathLength="100" :stroke-dasharray="`${contextPercentNumber} 100`"/></svg>{{ part.text }}</template></span></span>
 							</span>
-							<span class="run-config-chip-strategy" :aria-label="`上下文压缩：${runConfigStrategyText}${Number(props.contextUsage?.compactionCount) > 0 ? `，已压缩 ${Math.floor(Number(props.contextUsage.compactionCount))} 次` : ''}`">{{ (props.contextStrategy === 'model_summary' ? '摘要压缩' : '滑窗压缩') + (Number(props.contextUsage?.compactionCount) > 0 ? `·${Math.floor(Number(props.contextUsage.compactionCount))}` : '') }}</span>
+							<span v-if="props.contextStrategy === 'model_summary'" class="run-config-chip-strategy" :aria-label="`上下文压缩：${runConfigStrategyText}`">摘要压缩</span>
 							<ArrowDown class="chip-caret"/>
 						</button>
 						<el-popover v-else ref="runConfigPopover" v-model:visible="runConfigDesktopVisible"
@@ -707,9 +800,22 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 											<span v-if="runConfigThinkingBadge" class="run-config-status-thinking">{{ runConfigThinkingBadge }}</span>
 											<span v-if="props.currentFast" class="run-config-status-fast"><ModelFeatureIcon name="zap"/></span>
 										</span>
-										<span v-if="runConfigMetaParts.length" class="run-config-chip-meta"><span v-for="part in runConfigMetaParts" :key="part.key" class="run-config-meta-part" :class="part.key === 'fast' ? 'run-config-meta-fast' : ''" :title="part.key === 'fast' ? 'Fast 模式' : undefined"><ModelFeatureIcon v-if="part.key === 'fast'" name="zap"/><template v-else><svg v-if="part.key === 'context'" class="run-config-context-ring" :class="runConfigContextRingClass" viewBox="0 0 24 24" aria-hidden="true"><circle class="run-config-context-ring-track" cx="12" cy="12" r="9"/><circle class="run-config-context-ring-fill" cx="12" cy="12" r="9" pathLength="100" :stroke-dasharray="`${contextPercentNumber} 100`"/></svg>{{ part.text }}</template></span></span>
+										<span v-if="runConfigMetaParts.length" class="run-config-chip-meta">
+											<span v-for="part in runConfigMetaParts" :key="part.key" class="run-config-meta-part" :class="`run-config-meta-${part.key}`">
+												<ModelFeatureIcon v-if="part.key === 'fast'" name="zap" title="Fast 模式"/>
+												<template v-else-if="part.key === 'context'">
+													<svg class="run-config-context-ring" :class="runConfigContextRingClass" viewBox="0 0 24 24" aria-hidden="true">
+														<circle class="run-config-context-ring-track" cx="12" cy="12" r="9"/>
+														<circle class="run-config-context-ring-fill" cx="12" cy="12" r="9" pathLength="100" :stroke-dasharray="`${contextPercentNumber} 100`"/>
+													</svg>
+													<span class="run-context-full">{{ part.text }}</span>
+													<span class="run-context-short" :title="part.text">{{ props.contextPercentDisplay === '—' ? props.contextUsedDisplay : props.contextPercentDisplay }}</span>
+												</template>
+												<template v-else>{{ part.text }}</template>
+											</span>
+										</span>
 									</span>
-									<span class="run-config-chip-strategy" :aria-label="`上下文压缩：${runConfigStrategyText}${Number(props.contextUsage?.compactionCount) > 0 ? `，已压缩 ${Math.floor(Number(props.contextUsage.compactionCount))} 次` : ''}`">{{ (props.contextStrategy === 'model_summary' ? '摘要压缩' : '滑窗压缩') + (Number(props.contextUsage?.compactionCount) > 0 ? `·${Math.floor(Number(props.contextUsage.compactionCount))}` : '') }}</span>
+									<span v-if="props.contextStrategy === 'model_summary'" class="run-config-chip-strategy" :aria-label="`上下文压缩：${runConfigStrategyText}`">摘要压缩</span>
 									<ArrowDown class="chip-caret"/>
 								</button>
 							</template>
@@ -801,27 +907,25 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 							</div>
 						</el-drawer>
 						<el-tooltip v-if="props.running && !props.draft.trim() && !props.pendingAttachments.length" content="停止生成（右键或长按切换按钮形状）" placement="top" :show-after="260">
-							<button type="button" class="send-button stop-button" :class="{'is-round': stopButtonShape === 'circle'}" aria-label="停止生成" aria-description="右键单击或长按切换方形与圆形，偏好保存在当前浏览器" @click="clickStopButton" @contextmenu.prevent="stopButtonContextMenu" @pointerdown="startStopShapePress" @pointermove="moveStopShapePress" @pointerup="endStopShapePress" @pointercancel="cancelButtonShapeInteraction" @pointerleave="cancelButtonShapeInteraction" @keydown="buttonShapeKeydown">
+							<button type="button" class="send-button stop-button" :class="{'is-round': stopButtonShape === 'circle'}" aria-label="停止生成" aria-description="右键单击或长按切换方形与圆形，偏好保存在当前设备" @click="clickStopButton" @contextmenu.prevent="stopButtonContextMenu" @pointerdown="startStopShapePress" @pointermove="moveStopShapePress" @pointerup="endStopShapePress" @pointercancel="cancelButtonShapeInteraction" @pointerleave="cancelButtonShapeInteraction" @keydown="buttonShapeKeydown">
 								<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-									<rect v-if="stopButtonShape === 'circle'" x="5" y="5" width="14" height="14" rx="1.5"/>
-									<rect v-else x="4" y="4" width="16" height="16" rx="3"/>
+									<rect x="5" y="5" width="14" height="14" rx="2"/>
 								</svg>
 							</button>
 						</el-tooltip>
-						<template v-else>
-							<button type="button" class="send-button" :class="{'is-round': stopButtonShape === 'circle'}" aria-label="发送消息（桌面 Enter；触屏 Ctrl 或 Command 加 Enter）" aria-description="右键单击或长按切换方形与圆形，空输入也可切换；偏好保存在当前浏览器" :aria-disabled="!props.canSend"
+						<el-tooltip v-else placement="top-end" :show-after="260">
+							<template #content>
+								<span v-if="desktopClient">Enter 发送 · Shift+Enter 换行</span>
+								<span v-else class="composer-hints">Enter 发送 · Ctrl/⌘+Enter 也可发送</span>
+								<span v-if="!desktopClient" class="composer-touch-shortcut">Enter 换行 · Ctrl/⌘+Enter 发送</span>
+							</template>
+							<button type="button" class="send-button" :class="{'is-round': stopButtonShape === 'circle'}" aria-label="发送消息（桌面 Enter；触屏 Ctrl 或 Command 加 Enter）" aria-description="右键单击或长按切换方形与圆形，空输入也可切换；偏好保存在当前设备" :aria-disabled="!props.canSend"
 							        @click="clickSendButton" @contextmenu.prevent="stopButtonContextMenu" @pointerdown="startStopShapePress" @pointermove="moveStopShapePress" @pointerup="endStopShapePress" @pointercancel="cancelButtonShapeInteraction" @pointerleave="cancelButtonShapeInteraction" @keydown="buttonShapeKeydown">
-								<Promotion v-if="stopButtonShape !== 'circle'"/>
-								<svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V4M5 11l7-7 7 7"/></svg>
+								<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V4M5 11l7-7 7 7"/></svg>
 							</button>
-						</template>
+						</el-tooltip>
 					</div>
 				</div>
-			</div>
-			<div class="composer-hints mt-2 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[11px] text-ob-muted">
-				<span class="composer-desktop-shortcut">Enter 发送 · Ctrl/⌘+Enter 也可发送</span>
-				<span class="composer-touch-shortcut">Enter 换行 · Ctrl/⌘+Enter 发送</span>
-				<span class="composer-attachment-hint">图片/文本附件会随本轮发送</span>
 			</div>
 		</div>
 	</footer>
@@ -833,13 +937,15 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 
 .composer-shell {
 	pointer-events: none;
-	background: linear-gradient(to top, var(--ob-chat-bg) 85%, transparent);
+	background: var(--ob-chat-bg);
+	padding-block: 8px;
 	padding-right: var(--console-content-gutter, 1rem);
 	padding-left: var(--console-content-gutter, 1rem);
 }
 
 .composer-content {
-	width: min(100%, var(--console-content-max-width, 56rem));
+	width: min(100%, var(--console-content-max-width, 752px));
+	container: composer / inline-size;
 }
 
 .composer-shell > div {
@@ -910,16 +1016,22 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 .composer-box {
 	position: relative;
 	z-index: 40;
-	border: 1px solid var(--ob-chat-border);
-	border-radius: 13px;
+	border: 1px solid rgb(var(--ob-border-rgb) / .065);
+	border-radius: 22px;
 	background: var(--ob-chat-panel);
-	padding: 0.5rem;
-	box-shadow: var(--ob-shadow-panel);
+	padding: 12px 16px;
+	box-shadow: 0 1px 3px rgb(var(--ob-shadow-rgb) / .045), 0 6px 20px -8px rgb(var(--ob-shadow-rgb) / .095);
+	transition: border-color var(--ob-feedback) ease-out, box-shadow var(--ob-reveal) var(--ob-ease-out);
 }
-
+@media (hover: hover) {
+	.composer-box:hover { border-color: rgb(var(--ob-border-rgb) / .13); }
+}
 .composer-box:focus-within {
-	border-color: var(--ob-border-strong);
-	box-shadow: var(--ob-shadow-panel);
+	border-color: rgb(var(--ob-text-strong-rgb) / .27);
+	box-shadow: 0 1px 3px rgb(var(--ob-shadow-rgb) / .04), 0 8px 26px -8px rgb(var(--ob-shadow-rgb) / .14);
+}
+@media (forced-colors: active) {
+	.composer-box:focus-within { outline: 2px solid Highlight; }
 }
 
 .attachment-strip {
@@ -956,6 +1068,7 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 .attachment-upload-state.is-failed { background: rgb(var(--ob-danger-rgb) / 0.92); }
 .attachment-upload-track { height: 3px; margin-top: 0.15rem; border-radius: 3px; background: rgb(255 255 255 / 0.35); }
 .attachment-upload-track div { height: 100%; border-radius: inherit; background: currentColor; }
+.attachment-upload-track div { transition: width var(--ob-feedback) linear; }
 .attachment-upload-state.is-finalizing .attachment-upload-track div { opacity: 0.65; }
 
 .attachment-thumb {
@@ -1052,15 +1165,15 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 }
 
 .composer-textarea::placeholder {
-	color: var(--ob-text-muted);
+	color: var(--ob-placeholder);
 }
 
 .composer-toolbar {
 	display: grid;
-	grid-template-columns: minmax(0, 1fr) auto;
+	grid-template-columns: max-content minmax(0, 1fr);
 	align-items: center;
 	gap: 0.6rem;
-	padding: 0.15rem 0.1rem 0;
+	padding: 8px 2px 0;
 }
 
 .tool-btn {
@@ -1076,8 +1189,9 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 }
 
 .tool-btn svg {
-	width: 1rem;
-	height: 1rem;
+	width: var(--ob-icon-toolbar);
+	height: var(--ob-icon-toolbar);
+	stroke-width: var(--ob-icon-stroke);
 }
 
 .tool-btn-accent {
@@ -1148,9 +1262,27 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 
 .composer-status {
 	display: flex;
+	justify-content: flex-end;
 	min-width: 0;
 	align-items: center;
 	gap: 0.35rem;
+	container: run-controls / inline-size;
+}
+
+.composer-device {
+	display: flex;
+	align-items: center;
+	flex: none;
+	max-width: clamp(96px, 100cqw - 228px, 178px);
+	gap: 6px;
+}
+.composer-device:not(:has(.work-device-trigger)) { display: none; }
+.composer-device::after {
+	content: '';
+	flex: none;
+	width: 1px;
+	height: 14px;
+	background: var(--ob-border-strong);
 }
 
 .status-chip {
@@ -1177,7 +1309,7 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 }
 
 .run-config-chip {
-	max-width: min(24rem, 38vw);
+	max-width: 100%;
 	min-width: 0;
 	flex: 0 1 auto;
 	height: 1.78rem;
@@ -1185,7 +1317,7 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 	background: transparent;
 	padding: 0 0.34rem 0 0.48rem;
 	color: var(--ob-text-subtle);
-	font-size: 11.2px;
+	font-size: var(--ob-size-caption);
 }
 
 .run-config-chip:hover,
@@ -1207,7 +1339,7 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 	flex: 0 0 auto;
 	align-items: center;
 	color: var(--ob-text-muted);
-	font-weight: 520;
+	font-weight: 500;
 	white-space: nowrap;
 }
 
@@ -1216,7 +1348,7 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 	align-items: center;
 }
 
-/* Separators match the strategy's: "model · 高 · ⚡ · 滑窗压缩". */
+/* Keep separators between active status items only. */
 .run-config-chip-status::before,
 .run-config-chip-status > span + span::before {
 	content: "·";
@@ -1243,18 +1375,23 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 	flex: 0 0 auto;
 	white-space: nowrap;
 	color: var(--ob-text-muted);
-	font-weight: 520;
+	font-weight: 500;
 	font-variant-numeric: tabular-nums;
 }
 
 .run-config-chip-meta {
-	min-width: 0;
-	overflow: hidden;
-	text-overflow: ellipsis;
+	flex: none;
 	white-space: nowrap;
 	color: var(--ob-text-muted);
-	font-weight: 520;
+	font-weight: 500;
 }
+
+.run-context-short, .composer-status[data-fit] .run-context-full { display: none; }
+.composer-status[data-fit] .run-context-short { display: inline; }
+.composer-status[data-fit="brief"] .run-config-chip-strategy,
+.composer-status[data-fit="essential"] :is(.run-config-chip-status, .run-config-chip-strategy, .run-config-meta-thinking, .run-config-meta-fast),
+.composer-status[data-fit="essential"] .run-config-chip-meta:not(:has(.run-config-meta-context)),
+.composer-status[data-fit="essential"] .run-config-meta-context::before { display: none; }
 
 .run-config-meta-part + .run-config-meta-part::before {
 	content: " · ";
@@ -1298,7 +1435,7 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 
 .status-chip strong {
 	color: var(--ob-text);
-	font-weight: 650;
+	font-weight: 600;
 }
 
 button.status-chip {
@@ -1329,43 +1466,67 @@ button.status-chip:hover, .status-chip-active {
 }
 
 .send-button {
-	width: 2rem;
-	height: 2rem;
+	width: 36px;
+	height: 36px;
 	flex: 0 0 auto;
 	display: grid;
 	place-items: center;
+	background: transparent;
 	border: 0;
 	border-radius: 8px;
-	background: var(--ob-chat-button);
+	padding: 0;
 	color: var(--ob-chat-button-text);
 	line-height: 1;
 	cursor: pointer;
-	box-shadow: var(--ob-shadow-panel);
 	-webkit-touch-callout: none;
 	user-select: none;
 }
 
+.send-button::before,
+.send-button svg {
+	grid-area: 1 / 1;
+	pointer-events: none;
+}
+
+.send-button::before {
+	content: "";
+	width: 28px;
+	height: 28px;
+	border-radius: inherit;
+	background: var(--ob-chat-button);
+}
+
+.send-button.is-round { border-radius: 50%; }
 .send-button svg {
 	width: 1rem;
 	height: 1rem;
+	position: relative;
 }
-
-.stop-button {
-	background: var(--ob-danger);
-	box-shadow: 0 8px 18px rgb(var(--ob-danger-rgb) / 0.18);
-	-webkit-touch-callout: none;
-	user-select: none;
-}
-.send-button.is-round { border-radius: 50%; box-shadow: none; }
-.send-button.is-round:not(.stop-button) svg { width: 60%; height: 60%; }
 
 .send-button:disabled,
 .send-button[aria-disabled="true"] {
-	background: var(--ob-text-disabled);
+	opacity: .42;
 	cursor: not-allowed;
 }
 
+@media (prefers-reduced-motion: no-preference) {
+	.tool-btn, .run-config-chip, .send-button {
+		transition: background-color var(--ob-feedback), color var(--ob-feedback), opacity var(--ob-feedback), scale var(--ob-press), border-radius var(--ob-reveal) var(--ob-ease-out);
+	}
+	.tool-btn:active:not(:disabled), .send-button:active:not([aria-disabled="true"]) { scale: .91; }
+	.run-config-chip:active { scale: .982; }
+	.send-button svg { transition: translate var(--ob-reveal) var(--ob-ease-out), scale var(--ob-reveal) var(--ob-ease-out); }
+	.send-button[aria-disabled="true"] svg { translate: 0 1px; scale: .88; }
+	@media (hover: hover) {
+		.send-button:not(.stop-button):not([aria-disabled="true"]):hover svg { translate: 0 -1.5px; }
+	}
+	.attachment-card { animation: file-arrival var(--ob-reveal) var(--ob-ease-out); }
+	@starting-style { .send-button svg { scale: .75; } }
+}
+@keyframes file-arrival { from { opacity: 0; transform: translateY(5px) scale(.97); } }
+
 /* The page assistant's panel is narrow on any screen. */
+.is-compact .composer-box { padding: 8px; border-radius: 15px; }
 .composer-shell.is-compact { padding: .4rem .6rem .5rem; }
 .is-compact .composer-toolbar { grid-template-columns: auto minmax(0, 1fr); gap: .25rem; }
 .is-compact .composer-actions { gap: 0; }
@@ -1375,20 +1536,51 @@ button.status-chip:hover, .status-chip-active {
 .is-compact .run-config-chip-status { display: inline-flex; }
 
 .composer-touch-shortcut { display: none; }
-@media (hover: none) and (pointer: coarse) {
-	.composer-desktop-shortcut { display: none; }
+@media (min-width: 761px) {
+	.composer-shell:not(.is-compact) :deep(.reference-editor-content) { min-height: 44px; padding: 4px; font-size: 15px; }
+	.composer-shell:not(.is-compact) :deep(.reference-editor-placeholder) { padding: 4px; font-size: 15px; color: var(--ob-text-subtle); }
+}
+@media (min-width: 761px) {
+	/* Installed desktop shells can still hide all metadata in a narrow pane. */
+	.composer-shell:not(.is-compact) .run-config-chip-main > .run-config-chip-meta { display: inline; }
+	@container composer (max-width: 646px) {
+		.composer-actions { gap: 1px; }
+		.composer-toolbar { gap: 6px; }
+		.composer-status { gap: 3px; }
+		.composer-device { gap: 3px; }
+		.run-config-chip { padding-inline: 4px; gap: 3px; }
+	}
+	@container run-controls (max-width: 300px) {
+		.run-config-chip .chip-caret { display: none; }
+		.run-config-chip { padding-inline: 2px; }
+		.run-config-chip-main { gap: 2px; }
+	}
+	@container run-controls (max-width: 292px) {
+		.run-config-meta-context .run-config-context-ring { display: none; }
+	}
+	@container composer (max-width: 558px) {
+		.composer-shell:not(.is-compact) .composer-box .composer-actions { gap: 0; }
+		.composer-toolbar { padding-inline: 0; }
+	}
+	@container composer (max-width: 510px) {
+		.composer-shell:not(.is-compact) .composer-box .composer-toolbar { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+	}
+	@container composer (max-width: 539px) {
+		.composer-shell:not(.is-compact) .composer-toolbar:has(.run-config-chip-strategy) { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+	}
+}
+@media (max-width: 760px), (hover: none) and (pointer: coarse) {
 	.composer-touch-shortcut { display: inline; }
 }
-
 @media (max-width: 760px) {
 	.composer-shell { padding: .5rem .75rem 8px; }
-	.composer-box { padding: 7px; border-radius: 15px; }
-	.composer-status .run-config-chip-strategy { display: inline; font-size: 10px; }
+	.composer-box { padding: 10px 12px 8px; }
+	.composer-status .run-config-chip-strategy { display: inline; font-size: 11px; }
 	.composer-toolbar {
 		display: flex;
 		flex-wrap: nowrap;
 		gap: 0;
-		padding: 0;
+		padding: 4px 0 0;
 	}
 	/* Move the complete controls (including their hit areas and feedback)
 	   left, and give the reclaimed 12px to the model instead of just painting
@@ -1410,6 +1602,7 @@ button.status-chip:hover, .status-chip-active {
 		flex-wrap: nowrap;
 		gap: 0;
 	}
+	.composer-device { max-width: clamp(84px, 100cqw - 144px, 172px); gap: 4px; margin-right: 2px; }
 	/* The hit area stays generous; the model is a quiet text link, not a pill.
 	   Scope above the global dark .status-chip rule from interaction cards. */
 	.composer-toolbar button.run-config-chip {
@@ -1424,23 +1617,19 @@ button.status-chip:hover, .status-chip-active {
 		padding-inline: .375rem;
 	}
 	.run-config-chip-model { font-weight: 500; }
-	.run-config-chip-status { display: inline-flex; font-size: 10px; }
+	.run-config-chip-status { display: inline-flex; font-size: 11px; }
 	/* Phone uses the text itself as the menu affordance; the caret space is
 	   returned to the right-aligned model/status group. */
 	.composer-toolbar button.run-config-chip .chip-caret { display: none; }
 	.composer-clear:disabled { display: none; }
 	.composer-toolbar button.run-config-chip:focus-visible { outline: 2px solid var(--bear-accent); outline-offset: -2px; }
 	.run-config-chip-meta { display: none; }
-	.composer-attachment-hint { display: none; }
-	:deep(.reference-editor-content) { min-height: min(3rem, calc(var(--mobile-viewport-height, 100dvh) * .22)); padding: .55rem .5rem; }
-	:deep(.reference-editor-placeholder) { padding: .65rem .5rem; }
+	:deep(.reference-editor-content) { min-height: min(36px, calc(var(--mobile-viewport-height, 100dvh) * .22)); padding: 4px; }
+	:deep(.reference-editor-placeholder) { padding: 4px; color: var(--ob-text-subtle); }
+	/* The editor is width:100%, so a margin alone cannot clear the assistant. */
+	body:has([data-assistant-root] .assistant-ball) .composer-shell:not(.is-compact) :deep(.reference-editor) { max-width: calc(100% - 42px); }
 }
 
-@media (min-width: 761px) and (max-width: 1120px) {
-	.composer-toolbar { grid-template-columns: minmax(0, 1fr); gap: 2px; }
-	.composer-status { justify-content: flex-end; }
-	.run-config-chip { max-width: min(20rem, 38vw); }
-}
 
 @media (max-width: 760px), (hover: none) and (pointer: coarse) {
 	.composer-hints { display: none; }
@@ -1453,10 +1642,12 @@ button.status-chip:hover, .status-chip-active {
 		height: 44px;
 		flex: 0 0 auto;
 	}
-	/* Keep the tool controls at 44px height, but make the primary send button a
-	   little smaller so more of the row can be used by the model name. */
-	.send-button { width: 38px; height: 38px; }
 	.run-config-chip { min-height: 44px; }
+	@media (min-width: 761px) {
+		@container composer (max-width: 634px) {
+			.composer-shell:not(.is-compact) .composer-box .composer-toolbar { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+		}
+	}
 	.attachment-remove {
 		top: 0;
 		right: 0;

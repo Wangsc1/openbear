@@ -16,14 +16,13 @@ const attachmentTemplate = ast.find(node => node.type === 1 && node.props.some(p
 const editorTemplate = ast.find(node => node.type === 1 && node.tag === 'ReferenceEditor');
 const sendTemplate = ast.find(node => node.type === 1 && node.props.some(prop => prop.name === 'class' && prop.value?.content === 'send-button'));
 async function render(template, bindings) {
-  bindings = {stopButtonShape: 'square', ...bindings};
+  bindings = {stopButtonShape: 'square', desktopClient: false, ...bindings};
   let tree; const slotTrees = [];
   const compiled = compile(template.loc.source), app = createSSRApp({ render() { tree = compiled.call(this, bindings, []); return tree; } });
-  for (const name of ['Close', 'Document', 'Promotion', 'Layers', 'Coins', 'Clock3', 'ArrowDown']) app.component(name, { render: () => h('svg') });
+  for (const name of ['Close', 'Document', 'Promotion', 'ArrowDown']) app.component(name, { render: () => h('svg') });
   app.component('ElImage', { render: () => h('img') });
   app.component('ElTooltip', { inheritAttrs: false, render() { const nodes = this.$slots.default?.() || []; slotTrees.push(...nodes); return nodes; } });
   app.component('ReferenceEditor', { render: () => h('div') });
-  app.component('ContextUsageMeter', { props: ['usage'], render() { return h('button', {class: 'context-usage-trigger'}, `${this.usage?.used ?? '待实测'}`); } });
   const html = await renderToString(app); return { html, nodes: walk([tree, ...slotTrees]) };
 }
 
@@ -90,7 +89,7 @@ test('touch keyboard Enter inserts a hard break before ReferenceEditor sends; de
   const breaks = [], calls = [], props = { canSend: true, draft: 'draft', conversationUuid: 'A' };
   let touch = true, suggestion = false;
   const composerTextarea = ref({ editor: { view: { composing: false }, commands: { insertContent: node => breaks.push(node) } } });
-  const c = vm.createContext({ composerTextarea, window: { matchMedia: () => ({ matches: touch }) }, document: { querySelector: () => suggestion ? {} : null } });
+  const c = vm.createContext({ desktopClient: false, composerTextarea, window: { matchMedia: () => ({ matches: touch }) }, document: { querySelector: () => suggestion ? {} : null } });
   vm.runInContext(between(source, 'function onComposerKeydownCapture(', 'function scheduleRunConfigPosition('), c);
   const { nodes } = await render(editorTemplate, { props, composerTextarea, emit: (...args) => calls.push(args), onPaste() {}, onComposerKeydownCapture: c.onComposerKeydownCapture, scheduleRunConfigPosition() {}, onComposerFocusOut() {}, composerFocused: false });
   const node = nodes[0];
@@ -125,7 +124,8 @@ test('touch keyboard Enter inserts a hard break before ReferenceEditor sends; de
   suggestion = true; assert.equal(key().prevented, undefined);
   suggestion = false; touch = false; assert.equal(key().prevented, undefined);
   assert.equal(breaks.length, 1, 'only plain mobile Enter inserts a break');
-  touch=true;event=key();reference.event=event;
+  c.desktopClient=true; assert.equal(key().prevented,undefined,'touch-capable desktop client keeps Enter to send');
+  c.desktopClient=false; touch=true;event=key();reference.event=event;
   assert.equal(event.prevented,true,'plain touch Enter stays a newline');
   touch=false;event=key();reference.event=event;
   assert.equal(vm.runInContext('onKey(view,event)',reference),true,'desktop Enter still sends');
@@ -154,7 +154,7 @@ test('open desktop run-config popover follows composer focusout and visual viewp
   let stopWatch;
   const runConfigPopperOptions = ref({});
   const c = vm.createContext({ props, runConfigDesktopVisible, runConfigPopover, runConfigPopperOptions, runConfigContent: ref(null), window: win, nextTick, watch: (...args) => { stopWatch = watch(...args); } });
-  vm.runInContext('let runConfigPositionFrame = 0;\n' + between(source, 'function scheduleRunConfigPosition(', 'onMounted(() => {'), c);
+  vm.runInContext('let runConfigPositionFrame = 0;\n' + between(source, 'function scheduleRunConfigPosition(', 'let appAskGeneration ='), c);
   props.modelMenuOpen = true; runConfigDesktopVisible.value = true; await nextTick(); await nextTick(); flushFrame(); await nextTick();
   assert.deepEqual(positions, [80]);
   assert.equal(runConfigPopperOptions.value.strategy, 'absolute');
