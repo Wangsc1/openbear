@@ -272,12 +272,13 @@ test("stacked picker shows channel-specific context windows and keeps main usage
 	const alternate = { ...sampleModels[1], contextWindow: 800000 };
 	const wrapper = mountMenu({ stacked: true, models: [sampleModels[0], alternate, sampleModels[5]] });
 	const details = () => wrapper.get(".rcm-context").text();
-	assert.deepEqual(wrapper.findAll(".rcm-model-window").map(el => el.text()), ["1.05M", "未声明"]);
+	assert.deepEqual(wrapper.findAll(".rcm-window-value").map(el => el.text()), ["1.05M", "未声明"]);
+	assert.equal(wrapper.get(".rcm-channel-count").text(), "2 渠道");
 	assert.equal(wrapper.get(".model-select").attributes("aria-label"), "GPT-6 Astra（OpenAI/gpt-6-astra）");
 	assert.equal(wrapper.get(".model-select").attributes("aria-description"), "上下文 1.05M");
 	assert.match(details(), /上下文 1\.05M.*待实测.*压缩阈值 300K/);
 	await wrapper.setProps({ modelQuery: "Parrot备用", contextUsedDisplay: "216K" });
-	assert.equal(wrapper.get(".rcm-model-window").text(), "800K");
+	assert.equal(wrapper.get(".rcm-window-value").text(), "800K");
 	assert.match(details(), /上下文 1\.05M.*已用 216K/);
 	await wrapper.get(".model-select").trigger("click");
 	await wrapper.setProps({ modelQuery: "", currentModel: wrapper.emitted("select-model")[0][0].key, agentEffectiveModel: alternate.key });

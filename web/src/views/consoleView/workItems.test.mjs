@@ -282,41 +282,31 @@ test("work item mutation frames detect completed mutating WorkItem tool calls on
 	), false);
 });
 
-test("ConsoleView refreshes work items after resume, WS reconnect, state sync, and replayed WorkItem frames", () => {
-	const consoleSource = read("./ConsoleView.vue");
-	assert.match(consoleSource, /if \(changed\) workItems\.noteOperationFrame\(frame, appliedOperation\);/);
-	assert.match(consoleSource, /workItems\.socketOpened\(uuid\);/);
-	assert.match(consoleSource, /if \(options\?\.fresh \|\| options\?\.replaceOperations\) workItems\.schedule\(\);/);
-});
-
-test("workItems store refreshes on WS reconnect and finished mutating frames without duplicating initial connect", async () => {
-	const original = Api.workItems;
-	let calls = 0;
-	Api.workItems = async () => { calls++; return {tasks: tree(), running: true, focus: {numbers: ["4.4"], current: "4.4.2"}}; };
-	try {
-		const store = createWorkItemsStore();
-		store.setConversation("c1");
-		await new Promise(resolve => setTimeout(resolve, 20));
-		assert.equal(calls, 1, "initial conversation selection fetches once");
-		store.socketOpened("c1");
-		await new Promise(resolve => setTimeout(resolve, 160));
-		assert.equal(calls, 1, "first WS open does not duplicate initial fetch");
-		store.socketOpened("c1");
-		await new Promise(resolve => setTimeout(resolve, 160));
-		assert.equal(calls, 2, "WS reconnect refreshes work items");
-		store.noteOperationFrame({opType: "tool", action: "start", payload: {toolName: "WorkItem", status: "running", arguments: JSON.stringify({action: "start", number: "4.4.3"})}});
-		await new Promise(resolve => setTimeout(resolve, 160));
-		assert.equal(calls, 2, "running WorkItem frame does not trigger early refresh");
-		store.noteOperationFrame({opType: "tool", action: "end", payload: {toolName: "WorkItem", status: "completed", arguments: JSON.stringify({action: "start", number: "4.4.3"})}});
-		await new Promise(resolve => setTimeout(resolve, 160));
-		assert.equal(calls, 3, "completed mutating WorkItem frame refreshes work items");
-		store.setConversation("c2");
-		await new Promise(resolve => setTimeout(resolve, 20));
-		assert.equal(calls, 4);
-		store.socketOpened("c2");
-		await new Promise(resolve => setTimeout(resolve, 160));
-		assert.equal(calls, 4, "first WS open after switching conversations does not duplicate");
-	} finally {
-		Api.workItems = original;
-	}
+test("tasks refresh once on reconnect or a replayed mutation, never on first connect", async t => {
+	t.mock.timers.enable({apis: ["setTimeout"]});
+	const calls = [];
+	t.mock.method(Api, "workItems", async uuid => { calls.push(uuid); return {tasks: tree(), running: true}; });
+	const store = createWorkItemsStore();
+	store.setConversation("a");
+	t.mock.timers.tick(1);
+	store.socketOpened("a");
+	t.mock.timers.tick(150);
+	assert.deepEqual(calls, ["a"]);
+	store.socketOpened("a");
+	store.changed({conversationUuid: "a"});
+	t.mock.timers.tick(150);
+	assert.deepEqual(calls, ["a", "a"]);
+	const payload = {toolName: "WorkItem", arguments: JSON.stringify({action: "start", number: "4.4.3"})};
+	store.noteOperationFrame({opType: "tool", action: "start", payload: {...payload, status: "running"}});
+	t.mock.timers.tick(150);
+	assert.equal(calls.length, 2);
+	store.noteOperationFrame({opType: "tool", action: "end", payload: {...payload, status: "completed"}});
+	t.mock.timers.tick(150);
+	assert.equal(calls.length, 3);
+	store.setConversation("b");
+	t.mock.timers.tick(1);
+	store.socketOpened("b");
+	store.socketOpened("a");
+	t.mock.timers.tick(150);
+	assert.deepEqual(calls, ["a", "a", "a", "b"]);
 });

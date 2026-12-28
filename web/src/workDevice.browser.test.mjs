@@ -86,7 +86,7 @@ test('work-device picker on the real conversation page: desktop, folder defaults
       await composer.locator('.run-config-chip').click();
       const spec = page.locator('.rcm-context:visible');
       await spec.waitFor();
-      assert.match(await spec.innerText(), /已用 463.3K.*压缩阈值 500K/);
+      assert.deepEqual(await spec.locator('span').allTextContents(), ['上下文 1M', '已用 463.3K', '压缩阈值 500K']);
       assert.ok(await page.locator('.rcm-model-window:visible').first().isVisible());
       assert.ok(await spec.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
       await page.keyboard.press('Escape');
