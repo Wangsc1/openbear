@@ -89,6 +89,8 @@ const props = defineProps({
 	cachePercentText: {type: String, default: "—"},
 	durationText: {type: String, default: "—"},
 	costText: {type: String, default: "$0.0000"},
+	durationMs: Number,
+	costUsd: Number,
 });
 const emit = defineEmits([
 	"open-usage",
@@ -632,7 +634,10 @@ function focusInteraction(interactionId) {
 }
 
 function getReferenceOrder() { return composerTextarea.value?.getReferenceOrder?.() || []; }
-defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenceOrder});
+defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenceOrder,
+	interactionBlockReason: () => interactionSheet.value?.interactionBlockReason(),
+	releaseParkedInteraction: id => interactionSheet.value?.releaseParked(id),
+});
 </script>
 
 <template>
@@ -651,6 +656,7 @@ defineExpose({focus, adjustHeight, openFilePicker, focusInteraction, getReferenc
 
 			<PendingInteractionSheet
 				ref="interactionSheet"
+				:conversation-uuid="props.conversationUuid"
 				:items="props.pendingConfirmations"
 				:submitting="props.confirmationSubmitting"
 				:errors="props.confirmationErrors"
